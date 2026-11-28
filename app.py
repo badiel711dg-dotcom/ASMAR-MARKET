@@ -14990,6 +14990,141 @@ def asmar_ai():
 # =========================
 # DHIRGHAM — Independent Safe Guidance API
 # =========================
+
+@app.route("/api/dhirgham/action", methods=["POST"])
+def dhirgham_action():
+    import time
+
+    if get_dhirgham_chat_scope() == "disabled":
+        return jsonify({"ok": False, "error": "هذه الخدمة غير متاحة لهذا الحساب."}), 403
+
+    if session.get("merchant_id"):
+        return jsonify({"ok": False, "error": "إضافة المنتجات للسلة متاحة للزوار والعملاء فقط."}), 403
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or payload.get("action") != "add_to_cart":
+        return jsonify({"ok": False, "error": "نوع العملية غير صالح."}), 400
+
+    try:
+        product_id = int(payload.get("product_id"))
+        quantity = int(payload.get("quantity", 1))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "بيانات المنتج أو الكمية غير صالحة."}), 400
+
+    if product_id <= 0 or quantity != 1:
+        return jsonify({"ok": False, "error": "الكمية المطلوبة غير مدعومة في هذه العملية."}), 400
+
+    now = int(time.time())
+    recent = session.get("dhirgham_action_requests", [])
+    if not isinstance(recent, list):
+        recent = []
+    recent = [
+        stamp for stamp in recent
+        if isinstance(stamp, int) and 0 <= now - stamp < 60
+    ]
+    if len(recent) >= 20:
+        return jsonify({"ok": False, "error": "تم تنفيذ طلبات كثيرة. انتظر قليلاً ثم حاول مجدداً."}), 429
+    recent.append(now)
+    session["dhirgham_action_requests"] = recent
+
+    cart_session_id = session.get("cart_session_id")
+    if not cart_session_id:
+        cart_session_id = str(uuid.uuid4())
+        session["cart_session_id"] = cart_session_id
+
+    try:
+        with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            product = conn.execute("""
+                SELECT
+                    p.id, p.stock, p.status, p.currency,
+                    m.status AS merchant_status,
+                    m.account_status AS merchant_account_status
+                FROM products p
+                JOIN merchants m ON m.id = p.merchant_id
+                WHERE p.id = ?
+            """, (product_id,)).fetchone()
+
+            if product is None:
+                return jsonify({"ok": False, "error": "لم نعثر على هذا المنتج."}), 404
+
+            if (
+                product["status"] != "active"
+                or product["merchant_status"] != "approved"
+                or (product["merchant_account_status"] or "active") == "disabled"
+            ):
+                return jsonify({"ok": False, "error": "هذا المنتج غير متاح للشراء حالياً."}), 400
+
+            variant_count = conn.execute("""
+                SELECT COUNT(*) FROM product_variants WHERE product_id = ?
+            """, (product_id,)).fetchone()[0]
+
+            if variant_count:
+                return jsonify({
+                    "ok": False,
+                    "error": "هذا المنتج يحتاج اختيار اللون والمقاس أولاً. افتح صفحة المنتج واختر الخيارات المتاحة."
+                }), 409
+
+            available_stock = int(product["stock"] or 0)
+            if available_stock < 1:
+                return jsonify({"ok": False, "error": "نفد مخزون هذا المنتج."}), 400
+
+            product_currency = (product["currency"] or "YER").strip().upper()
+            currencies = conn.execute("""
+                SELECT DISTINCT UPPER(TRIM(COALESCE(p.currency, 'YER'))) AS currency
+                FROM cart_items c
+                JOIN products p ON p.id = c.product_id
+                WHERE c.session_id = ?
+            """, (cart_session_id,)).fetchall()
+
+            if any(row["currency"] != product_currency for row in currencies):
+                return jsonify({
+                    "ok": False,
+                    "error": "لا يمكن جمع منتجات بعملات مختلفة في السلة نفسها."
+                }), 400
+
+            existing = conn.execute("""
+                SELECT id, quantity
+                FROM cart_items
+                WHERE session_id = ? AND product_id = ? AND variant_id = 0
+            """, (cart_session_id, product_id)).fetchone()
+
+            if existing:
+                new_quantity = int(existing["quantity"]) + 1
+                if new_quantity > available_stock:
+                    return jsonify({
+                        "ok": False,
+                        "error": "الكمية المطلوبة تتجاوز المخزون المتاح."
+                    }), 400
+                conn.execute("""
+                    UPDATE cart_items SET quantity = ? WHERE id = ?
+                """, (new_quantity, existing["id"]))
+            else:
+                conn.execute("""
+                    INSERT INTO cart_items
+                    (session_id, product_id, variant_id, color, size, quantity)
+                    VALUES (?, ?, 0, NULL, NULL, 1)
+                """, (cart_session_id, product_id))
+
+            cart_count = conn.execute("""
+                SELECT COALESCE(SUM(quantity), 0)
+                FROM cart_items
+                WHERE session_id = ?
+            """, (cart_session_id,)).fetchone()[0]
+
+        return jsonify({
+            "ok": True,
+            "message": "تمت إضافة المنتج إلى سلتك بنجاح.",
+            "cart_count": int(cart_count),
+            "cart_url": "/cart"
+        }), 200
+
+    except Exception:
+        app.logger.exception("DHIRGHAM ADD TO CART ERROR")
+        return jsonify({"ok": False, "error": "تعذر إضافة المنتج الآن. حاول مرة أخرى."}), 500
+
+
 @app.route("/api/dhirgham/chat", methods=["POST"])
 def dhirgham_chat():
     import time
@@ -15469,6 +15604,7 @@ def dhirgham_chat():
                     "currency": item["currency"],
                     "is_offer": bool(offer["is_offer"]),
                     "available": item["available_stock"] > 0,
+                    "has_variants": bool(item["has_variants"]),
                     "merchant": item["merchant_name"],
                     "url": f"/product/{item['id']}"
                 })

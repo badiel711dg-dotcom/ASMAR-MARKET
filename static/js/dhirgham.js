@@ -119,10 +119,8 @@
                     const productUrl=String(product?.url || "");
                     if(!product || !productUrl.startsWith("/product/") || !/^[0-9]+$/.test(productUrl.slice(9))) return;
 
-                    const card=document.createElement("a");
+                    const card=document.createElement("article");
                     card.className="dhirgham-product-card";
-                    card.href=String(product.url);
-                    card.setAttribute("aria-label","عرض "+String(product.name || "المنتج"));
 
                     const imageUrl=String(product.image_url || "");
                     if(imageUrl.startsWith("/static/uploads/") && !imageUrl.includes("..")){
@@ -159,8 +157,7 @@
                     status.className=product.available
                         ? "dhirgham-product-available"
                         : "dhirgham-product-unavailable";
-                    status.textContent=product.available
-                        ? "متوفر" : "غير متوفر حالياً";
+                    status.textContent=product.available ? "متوفر" : "غير متوفر حالياً";
                     details.appendChild(status);
 
                     if(product.merchant){
@@ -170,6 +167,65 @@
                         details.appendChild(merchant);
                     }
 
+                    const actions=document.createElement("div");
+                    actions.className="dhirgham-product-actions";
+
+                    const detailsLink=document.createElement("a");
+                    detailsLink.className="dhirgham-product-details-link";
+                    detailsLink.href=productUrl;
+                    detailsLink.textContent="تفاصيل المنتج";
+                    actions.appendChild(detailsLink);
+
+                    const actionButton=document.createElement("button");
+                    actionButton.type="button";
+                    actionButton.className="dhirgham-product-add";
+                    if(!product.available){
+                        actionButton.textContent="غير متوفر";
+                        actionButton.disabled=true;
+                    }else if(product.has_variants){
+                        actionButton.textContent="اختر اللون والمقاس";
+                        actionButton.addEventListener("click",()=>{ window.location.assign(productUrl); });
+                    }else{
+                        actionButton.textContent="أضف إلى السلة";
+                        actionButton.addEventListener("click",async()=>{
+                            if(actionButton.disabled) return;
+                            actionButton.disabled=true;
+                            actionButton.textContent="جارٍ الإضافة...";
+                            try{
+                                const response=await fetch("/api/dhirgham/action",{
+                                    method:"POST",
+                                    credentials:"same-origin",
+                                    headers:{
+                                        "Content-Type":"application/json",
+                                        "X-CSRFToken":csrf
+                                    },
+                                    body:JSON.stringify({
+                                        action:"add_to_cart",
+                                        product_id:Number(product.id),
+                                        quantity:1
+                                    })
+                                });
+                                const result=await response.json().catch(()=>({}));
+                                if(!response.ok || !result.ok){
+                                    throw new Error(result.error || "تعذرت إضافة المنتج للسلة.");
+                                }
+                                actionButton.textContent="تمت الإضافة ✓";
+                                const confirmation=document.createElement("div");
+                                confirmation.className="dhirgham-cart-confirmation";
+                                confirmation.textContent=result.message || "تمت إضافة المنتج إلى سلتك.";
+                                actions.appendChild(confirmation);
+                            }catch(error){
+                                actionButton.disabled=false;
+                                actionButton.textContent="أضف إلى السلة";
+                                const notice=document.createElement("div");
+                                notice.className="dhirgham-cart-error";
+                                notice.textContent=error.message || "تعذرت الإضافة. حاول مجدداً.";
+                                actions.appendChild(notice);
+                            }
+                        });
+                    }
+                    actions.appendChild(actionButton);
+                    details.appendChild(actions);
                     card.appendChild(details);
                     grid.appendChild(card);
                 });
