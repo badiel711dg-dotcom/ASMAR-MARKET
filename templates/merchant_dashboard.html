@@ -1041,6 +1041,11 @@ header:before { background:var(--mo-champagne) !important; }
                     <a class="tool" href="/merchant/settings"><svg class="mo-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="m19 13 2 1-2 4-2-1-2 1v2H9v-2l-2-1-2 1-2-4 2-1v-2l-2-1 2-4 2 1 2-1V4h6v2l2 1 2-1 2 4-2 1Z"/></svg><span>إعدادات المتجر</span></a>
                     <a class="tool" href="/merchant/complaints"><svg class="mo-icon" viewBox="0 0 24 24"><path d="M12 3 20 6v5c0 5-3.4 8.3-8 10-4.6-1.7-8-5-8-10V6l8-3Z"/><path d="M12 8v5m0 3h.01"/></svg><span>الشكاوى</span></a>
                     <a class="tool" href="/merchant/notifications"><svg class="mo-icon" viewBox="0 0 24 24"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg><span>الإشعارات{% if unread_notifications > 0 %}<b class="notification-badge">{{ unread_notifications }}</b>{% endif %}</span></a>
+                    <button type="button" class="tool primary" id="merchant-push-enable">
+                        <svg class="mo-icon" viewBox="0 0 24 24"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>
+                        <span>تفعيل إشعارات المتجر</span>
+                    </button>
+                    <p id="merchant-push-status" role="status" aria-live="polite"></p>
                 </div>
             </section>
         </div>
@@ -1064,6 +1069,115 @@ function copyStoreLink(button){
         window.prompt("انسخ رابط متجرك:", url);
     });
 }
+</script>
+
+<script>
+(function () {
+    const vapidPublicKey = {{ vapid_public_key|tojson }};
+    const csrfToken = {{ csrf_token|tojson }};
+    const merchantId = {{ session.get("merchant_id")|tojson }};
+    const button = document.getElementById("merchant-push-enable");
+    const status = document.getElementById("merchant-push-status");
+
+    if (!merchantId || !vapidPublicKey || !button) return;
+
+    if (!("serviceWorker" in navigator) ||
+        !("PushManager" in window) ||
+        !("Notification" in window)) {
+        status.textContent = "المتصفح لا يدعم إشعارات المتجر.";
+        button.disabled = true;
+        return;
+    }
+
+    function urlBase64ToUint8Array(base64String) {
+        const padding = "=".repeat((4 - base64String.length % 4) % 4);
+        const base64 = (base64String + padding)
+            .replace(/-/g, "+")
+            .replace(/_/g, "/");
+        const rawData = window.atob(base64);
+        return Uint8Array.from(
+            [...rawData].map(char => char.charCodeAt(0))
+        );
+    }
+
+    async function syncMerchantNotifications(requestPermission) {
+        try {
+            let permission = Notification.permission;
+
+            if (permission === "default" && requestPermission) {
+                permission = await Notification.requestPermission();
+            }
+
+            if (permission === "default") {
+                status.textContent = "اضغط زر التفعيل للسماح بإشعارات طلبات متجرك.";
+                return;
+            }
+
+            if (permission === "denied") {
+                status.textContent = "الإشعارات محظورة. اسمح بها من إعدادات الموقع في المتصفح.";
+                return;
+            }
+
+            if (permission !== "granted") return;
+
+            status.textContent = "جارٍ تجهيز إشعارات المتجر...";
+            const registration =
+                await navigator.serviceWorker.register("/sw.js");
+
+            let subscription =
+                await registration.pushManager.getSubscription();
+
+            if (!subscription) {
+                subscription = await registration.pushManager.subscribe({
+                    userVisibleOnly: true,
+                    applicationServerKey:
+                        urlBase64ToUint8Array(vapidPublicKey)
+                });
+            }
+
+            const response = await fetch("/api/push/subscribe", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-CSRFToken": csrfToken
+                },
+                body: JSON.stringify(subscription.toJSON())
+            });
+
+            const result = await response.json();
+            if (!response.ok || !result.ok) {
+                throw new Error(result.error || "Subscription failed");
+            }
+
+            status.textContent = "إشعارات المتجر مفعّلة.";
+            button.textContent = "إشعارات المتجر مفعّلة";
+            button.disabled = true;
+        } catch (error) {
+            console.error("Merchant push error:", error);
+            status.textContent = "تعذّر التفعيل. حاول مرة أخرى.";
+            button.disabled = false;
+        }
+    }
+
+    button.addEventListener("click", function () {
+        button.disabled = true;
+        syncMerchantNotifications(true).finally(function () {
+            if (Notification.permission !== "granted" ||
+                !status.textContent.includes("مفعّلة")) {
+                button.disabled = false;
+            }
+        });
+    });
+
+    // المزامنة التلقائية مسموحة فقط إذا كان الإذن ممنوحاً مسبقاً.
+    if (Notification.permission === "granted") {
+        syncMerchantNotifications(false);
+    } else if (Notification.permission === "denied") {
+        status.textContent = "الإشعارات محظورة من إعدادات المتصفح.";
+    } else {
+        status.textContent = "يمكنك تفعيل إشعارات المتجر عند الضغط على الزر.";
+    }
+})();
 </script>
 
 {% include "partials/dhirgham_widget.html" %}

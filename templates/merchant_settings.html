@@ -43,12 +43,17 @@ input[readonly]{background:#f7f5f1;color:var(--muted)}
 .notice{padding:12px 14px;background:#f5f0e7;border-radius:9px;font-size:13px;line-height:1.8;margin-bottom:16px}
 .status{font-size:13px;color:var(--muted);margin-top:10px;line-height:1.8}
 .back{display:block;text-align:center;color:var(--muted);text-decoration:none;padding:15px}
+
+.notification-options{display:grid;grid-template-columns:1fr 1fr;gap:0 18px}
+.notification-option{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 2px;border-bottom:1px solid var(--line);font-size:14px;font-weight:700}
+.notification-option input{width:19px;height:19px;flex:0 0 19px;accent-color:var(--gold)}
+.notification-success{padding:12px 14px;margin-bottom:15px;background:#f5f0e7;color:#75603d;border-radius:9px;font-size:13px;line-height:1.8}
 @media(max-width:600px){
  .container{margin:22px auto}
  .stats{gap:8px}
  .stat{padding:12px}
  .stat strong{font-size:21px}
- .grid-two{grid-template-columns:1fr}
+ .grid-two{grid-template-columns:1fr}.notification-options{grid-template-columns:1fr}
  .card{padding:17px}
  .intro h1{font-size:22px}
 }
@@ -66,6 +71,42 @@ input[readonly]{background:#f7f5f1;color:var(--muted)}
 <div class="stat"><small>الطلبات</small><strong>{{ total_orders }}</strong></div>
 <div class="stat"><small>المتابعون</small><strong>{{ total_followers }}</strong></div>
 </section>
+
+<section class="card" aria-labelledby="merchant-notification-title">
+<h2 id="merchant-notification-title">إعدادات إشعارات المتجر</h2>
+<p class="note">تحكم في التنبيهات التي تصلك عن نشاط متجرك. هذه التفضيلات لا توقف الإشعارات الداخلية داخل لوحة التحكم.</p>
+{% if request.args.get('updated') == 'notifications' %}
+<div class="notification-success" role="status">تم حفظ تفضيلات إشعارات المتجر بنجاح.</div>
+{% endif %}
+<form method="POST">
+<input type="hidden" name="csrf_token" value="{{ get_csrf_token() }}">
+<input type="hidden" name="action" value="save_notification_preferences">
+<div class="notification-options">
+<label class="notification-option" for="merchant-new-orders">
+<span>الطلبات الجديدة</span>
+<input id="merchant-new-orders" type="checkbox" name="new_orders_enabled" value="1" {% if notification_preferences['new_orders_enabled'] %}checked{% endif %}>
+</label>
+<label class="notification-option" for="merchant-order-updates">
+<span>تحديثات الطلبات</span>
+<input id="merchant-order-updates" type="checkbox" name="order_updates_enabled" value="1" {% if notification_preferences['order_updates_enabled'] %}checked{% endif %}>
+</label>
+<label class="notification-option" for="merchant-products-inventory">
+<span>المنتجات والمخزون</span>
+<input id="merchant-products-inventory" type="checkbox" name="products_inventory_enabled" value="1" {% if notification_preferences['products_inventory_enabled'] %}checked{% endif %}>
+</label>
+<label class="notification-option" for="merchant-offers">
+<span>العروض والخصومات</span>
+<input id="merchant-offers" type="checkbox" name="offers_enabled" value="1" {% if notification_preferences['offers_enabled'] %}checked{% endif %}>
+</label>
+<label class="notification-option" for="merchant-store-admin">
+<span>تنبيهات المتجر والإدارة</span>
+<input id="merchant-store-admin" type="checkbox" name="store_admin_enabled" value="1" {% if notification_preferences['store_admin_enabled'] %}checked{% endif %}>
+</label>
+</div>
+<button class="btn btn-gold" type="submit">حفظ تفضيلات الإشعارات</button>
+</form>
+</section>
+
 <section class="card">
 <h2>هوية المتجر</h2>
 <p class="note">حدّث اسم متجرك والوصف الذي يظهر للعملاء.</p>

@@ -29,6 +29,26 @@ body{margin:0;background:#FDFBF7;color:#40352D;font-family:"Tajawal","Noto Sans 
 .account-actions a:hover,.account-actions button:hover{color:#A98750}
 .customer-logout-form{grid-column:1/-1;margin:0;padding:0}
 .account-back{display:block;text-align:center;margin-top:30px;color:#927F69;text-decoration:none;font-size:13px}
+
+.notification-card{margin-top:26px;padding-top:22px;border-top:1px solid #E8DFD2}
+.notification-card h2{font-size:18px;margin:0 0 8px;color:#40352D}
+.notification-note{font-size:13px;line-height:1.8;color:#927F69;margin:0 0 16px}
+.notification-option{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:13px 2px;border-bottom:1px solid #EEE8DE;font-size:14px;font-weight:700}
+.notification-option input{width:19px;height:19px;accent-color:#A98750;flex:0 0 19px}
+.notification-save{width:100%;min-height:45px;margin-top:17px;border:0;background:#A98750;color:#fff;font:700 14px inherit;cursor:pointer}
+.notification-success{padding:10px 12px;margin-bottom:14px;background:#F5F0E7;color:#75603D;font-size:13px}
+
+.account-edit{margin-top:26px;padding-top:22px;border-top:1px solid #E8DFD2}
+.account-edit h2{font-size:18px;margin:0 0 8px;color:#40352D}
+.account-edit-note{font-size:13px;line-height:1.8;color:#927F69;margin:0 0 16px}
+.account-field{display:block;margin:14px 0}
+.account-field span{display:block;font-size:13px;font-weight:700;color:#75634F;margin-bottom:7px}
+.account-field input,.account-field select{width:100%;height:45px;padding:9px 12px;border:1px solid #E8DFD2;border-radius:0;background:#fff;color:#40352D;font:14px inherit;outline-color:#A98750}
+.account-phone-row{display:grid;grid-template-columns:minmax(105px,0.8fr) 2fr;gap:10px}
+.account-submit{width:100%;min-height:45px;margin-top:10px;border:0;background:#A98750;color:#fff;font:700 14px inherit;cursor:pointer}
+.account-status{padding:11px 12px;margin:0 0 14px;background:#F5F0E7;color:#75603D;font-size:13px;line-height:1.8}
+.account-error{background:#F9EEEE;color:#963F3F}
+.account-edit + .account-edit{margin-top:25px}
 @media(max-width:420px){.account-wrap{padding:18px 12px 35px}.account-actions{gap:12px 16px}.account-actions a,.account-actions button{font-size:13px}}
 </style>
 </head>
@@ -46,6 +66,119 @@ body{margin:0;background:#FDFBF7;color:#40352D;font-family:"Tajawal","Noto Sans 
     <div class="info"><span class="info-icon"><svg viewBox="0 0 24 24"><path d="M5 4h14v17H5zM8 8h8M8 12h8M8 16h5"/></svg></span><div class="info-copy"><div class="info-label">عدد الطلبات</div><div class="info-value">{{ orders_count }}</div></div></div>
     <div class="info"><span class="info-icon"><svg viewBox="0 0 24 24"><path d="M20.8 8.8c0 5.2-8.8 11-8.8 11s-8.8-5.8-8.8-11A4.8 4.8 0 0 1 12 6.1a4.8 4.8 0 0 1 8.8 2.7z"/></svg></span><div class="info-copy"><div class="info-label">متابعة MODRONE</div><div class="info-value">{% if is_following %}أنت تتابع المنصة{% else %}لا تتابع المنصة حالياً{% endif %}</div></div></div>
   </div>
+
+
+  <section class="account-edit" aria-labelledby="profile-edit-title">
+    <h2 id="profile-edit-title">تعديل البيانات الشخصية</h2>
+    <p class="account-edit-note">يمكنك تحديث اسمك ورقم هاتفك المسجل في MODR ONE.</p>
+
+    {% if request.args.get('updated') == 'profile' %}
+      <div class="account-status" role="status">تم تحديث بيانات حسابك بنجاح.</div>
+    {% elif request.args.get('updated') == 'profile_unchanged' %}
+      <div class="account-status" role="status">لم يتم إجراء أي تغيير؛ بياناتك الحالية كما هي.</div>
+    {% elif request.args.get('error') == 'invalid_name' %}
+      <div class="account-status account-error" role="alert">يرجى إدخال اسم صحيح لا يتجاوز 100 حرف.</div>
+    {% elif request.args.get('error') == 'invalid_phone' %}
+      <div class="account-status account-error" role="alert">رقم الهاتف غير صحيح. تحقق من مفتاح الدولة والرقم.</div>
+    {% elif request.args.get('error') == 'phone_exists' %}
+      <div class="account-status account-error" role="alert">رقم الهاتف مسجل بالفعل في حساب آخر.</div>
+    {% endif %}
+
+    <form method="POST" action="/customer/account">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="action" value="update_profile">
+
+      <label class="account-field">
+        <span>الاسم</span>
+        <input type="text" name="name" value="{{ customer['name'] }}" maxlength="100" autocomplete="name" required>
+      </label>
+
+      <label class="account-field">
+        <span>رقم الهاتف</span>
+        <div class="account-phone-row">
+          <select name="country_code" aria-label="مفتاح الدولة" required>
+            {% for country in countries %}
+              <option value="{{ country['code'] }}" {% if country['code'] == current_country_code %}selected{% endif %}>
+                {{ country['name_ar'] }} ({{ country['code'] }})
+              </option>
+            {% endfor %}
+          </select>
+          <input type="tel" name="phone" value="{{ current_phone_input }}" autocomplete="tel-national" inputmode="tel" required>
+        </div>
+      </label>
+
+      <button class="account-submit" type="submit">حفظ البيانات الشخصية</button>
+    </form>
+  </section>
+
+  <section class="account-edit" aria-labelledby="password-change-title">
+    <h2 id="password-change-title">تغيير كلمة المرور</h2>
+    <p class="account-edit-note">لأمان حسابك، أدخل كلمة المرور الحالية قبل تعيين كلمة مرور جديدة.</p>
+
+    {% if request.args.get('updated') == 'password' %}
+      <div class="account-status" role="status">تم تغيير كلمة مرور حسابك بنجاح.</div>
+    {% elif request.args.get('error') == 'password_required' %}
+      <div class="account-status account-error" role="alert">يرجى تعبئة جميع حقول كلمة المرور.</div>
+    {% elif request.args.get('error') == 'wrong_current_password' %}
+      <div class="account-status account-error" role="alert">كلمة المرور الحالية غير صحيحة.</div>
+    {% elif request.args.get('error') == 'weak_password' %}
+      <div class="account-status account-error" role="alert">يجب ألا تقل كلمة المرور الجديدة عن 8 أحرف.</div>
+    {% elif request.args.get('error') == 'password_mismatch' %}
+      <div class="account-status account-error" role="alert">كلمتا المرور الجديدتان غير متطابقتين.</div>
+    {% elif request.args.get('error') == 'same_password' %}
+      <div class="account-status account-error" role="alert">اختر كلمة مرور جديدة مختلفة عن الحالية.</div>
+    {% endif %}
+
+    <form method="POST" action="/customer/account">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="action" value="change_password">
+
+      <label class="account-field">
+        <span>كلمة المرور الحالية</span>
+        <input type="password" name="current_password" autocomplete="current-password" required>
+      </label>
+      <label class="account-field">
+        <span>كلمة المرور الجديدة</span>
+        <input type="password" name="new_password" minlength="8" autocomplete="new-password" required>
+      </label>
+      <label class="account-field">
+        <span>تأكيد كلمة المرور الجديدة</span>
+        <input type="password" name="confirm_password" minlength="8" autocomplete="new-password" required>
+      </label>
+
+      <button class="account-submit" type="submit">تحديث كلمة المرور</button>
+    </form>
+  </section>
+
+  <section class="notification-card" aria-labelledby="customer-notification-title">
+    <h2 id="customer-notification-title">إعدادات الإشعارات</h2>
+    <p class="notification-note">اختر التنبيهات التي تريد استقبالها على هذا الجهاز عند تفعيل إذن الإشعارات من المتصفح.</p>
+    {% if request.args.get('updated') == 'notifications' %}
+      <div class="notification-success" role="status">تم حفظ تفضيلات الإشعارات بنجاح.</div>
+    {% endif %}
+    <form method="POST" action="/customer/account">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="action" value="save_notification_preferences">
+      <label class="notification-option" for="customer-orders-enabled">
+        <span>تحديثات طلباتي</span>
+        <input id="customer-orders-enabled" type="checkbox" name="orders_enabled" value="1" {% if notification_preferences['orders_enabled'] %}checked{% endif %}>
+      </label>
+      <label class="notification-option" for="customer-shipping-enabled">
+        <span>الشحن والتوصيل</span>
+        <input id="customer-shipping-enabled" type="checkbox" name="shipping_enabled" value="1" {% if notification_preferences['shipping_enabled'] %}checked{% endif %}>
+      </label>
+      <label class="notification-option" for="customer-account-enabled">
+        <span>تنبيهات الحساب</span>
+        <input id="customer-account-enabled" type="checkbox" name="account_enabled" value="1" {% if notification_preferences['account_enabled'] %}checked{% endif %}>
+      </label>
+      <label class="notification-option" for="customer-marketing-enabled">
+        <span>العروض والمنتجات والكوبونات</span>
+        <input id="customer-marketing-enabled" type="checkbox" name="marketing_enabled" value="1" {% if notification_preferences['marketing_enabled'] %}checked{% endif %}>
+      </label>
+      <p class="notification-note">التسويق اختياري ومستقل عن إشعارات الطلبات، ويمكنك إيقافه في أي وقت.</p>
+      <button class="notification-save" type="submit">حفظ تفضيلات الإشعارات</button>
+    </form>
+  </section>
 
   <nav class="account-actions" aria-label="روابط الحساب">
     <a href="/customer/orders"><svg viewBox="0 0 24 24"><path d="M5 4h14v17H5zM8 8h8M8 12h8M8 16h5"/></svg>مشترياتي</a>

@@ -2985,6 +2985,7 @@ def unified_login():
 
                 rotate_authenticated_session()
                 session["customer_id"] = customer["id"]
+                claim_guest_push_subscriptions_for_customer(customer["id"])
                 session["welcome_gate_passed"] = True
                 session["customer_name"] = customer["name"]
                 mark_authenticated_session_permanent()
@@ -3090,6 +3091,7 @@ def customer_login():
 
             rotate_authenticated_session()
             session["customer_id"] = customer["id"]
+            claim_guest_push_subscriptions_for_customer(customer["id"])
             session["welcome_gate_passed"] = True
             session["customer_name"] = customer["name"]
             mark_authenticated_session_permanent()
@@ -3694,6 +3696,13 @@ def admin_order_status(order_id):
             WHERE order_id = ?
         """, (order_id,)).fetchall()
 
+        order_update_merchant_ids = sorted({
+            row["merchant_id"]
+            for row in merchant_orders
+            if row["merchant_id"] is not None
+            and row["status"] != new_status
+        })
+
         if new_status == "ملغي" and old_status != "ملغي":
             for merchant_order in merchant_orders:
 
@@ -3817,6 +3826,24 @@ def admin_order_status(order_id):
                     order_id,
                     customer_message
                 ))
+
+    # إشعار التجار الذين تغيرت حالة طلباتهم من لوحة الإدارة.
+    for order_update_merchant_id in order_update_merchant_ids:
+        try:
+            send_push_notification(
+                merchant_id=order_update_merchant_id,
+                title="تحديث على طلبك",
+                body=f"تم تحديث حالة الطلب رقم #{order_id} إلى: {new_status}",
+                url="/merchant/orders",
+                category="order_updates"
+            )
+        except Exception as exc:
+            app.logger.warning(
+                "Admin order update push failed for order %s merchant %s: %s",
+                order_id,
+                order_update_merchant_id,
+                exc
+            )
 
     return redirect("/admin/orders")
 
@@ -5427,6 +5454,17 @@ def admin_subscription_request_approve(request_id):
         ))
 
         conn.commit()
+
+    try:
+        send_push_notification(
+            merchant_id=subscription_request["merchant_id"],
+            title="تم تفعيل اشتراكك بنجاح",
+            body=f"تم اعتماد اشتراكك في باقة {subscription_request['plan_name']}.",
+            url="/merchant/dashboard",
+            category="store_admin"
+        )
+    except Exception as exc:
+        app.logger.warning("Subscription approval push failed: %s", exc)
 
     return redirect("/admin/subscription-requests")
 
@@ -9011,7 +9049,8 @@ def merchant_dashboard():
         female_followers=female_followers,
         unknown_followers=unknown_followers,
         merchant_plan=merchant_plan,
-        merchant_plan_level=merchant_plan_level
+        merchant_plan_level=merchant_plan_level,
+        vapid_public_key=os.environ.get("ASMAR_VAPID_PUBLIC_KEY", "")
     )
 
 
@@ -10320,6 +10359,40 @@ def merchant_settings():
 
         if request.method == "POST":
 
+            if request.form.get("action") == "save_notification_preferences":
+                preference_values = {
+                    "new_orders_enabled": int(request.form.get("new_orders_enabled") == "1"),
+                    "order_updates_enabled": int(request.form.get("order_updates_enabled") == "1"),
+                    "products_inventory_enabled": int(request.form.get("products_inventory_enabled") == "1"),
+                    "offers_enabled": int(request.form.get("offers_enabled") == "1"),
+                    "store_admin_enabled": int(request.form.get("store_admin_enabled") == "1"),
+                }
+
+                conn.execute("""
+                    INSERT OR IGNORE INTO push_notification_preferences (merchant_id)
+                    VALUES (?)
+                """, (merchant_id,))
+
+                conn.execute("""
+                    UPDATE push_notification_preferences
+                    SET new_orders_enabled = ?,
+                        order_updates_enabled = ?,
+                        products_inventory_enabled = ?,
+                        offers_enabled = ?,
+                        store_admin_enabled = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE merchant_id = ?
+                """, (
+                    preference_values["new_orders_enabled"],
+                    preference_values["order_updates_enabled"],
+                    preference_values["products_inventory_enabled"],
+                    preference_values["offers_enabled"],
+                    preference_values["store_admin_enabled"],
+                    merchant_id
+                ))
+                conn.commit()
+                return redirect("/merchant/settings?updated=notifications")
+
             # =========================
             # حفظ هوية المتجر
             # =========================
@@ -10458,6 +10531,19 @@ def merchant_settings():
             (merchant_id,)
         ).fetchone()[0]
 
+        conn.execute("""
+            INSERT OR IGNORE INTO push_notification_preferences (merchant_id)
+            VALUES (?)
+        """, (merchant_id,))
+
+        notification_preferences = conn.execute("""
+            SELECT new_orders_enabled, order_updates_enabled,
+                   products_inventory_enabled, offers_enabled,
+                   store_admin_enabled
+            FROM push_notification_preferences
+            WHERE merchant_id = ?
+        """, (merchant_id,)).fetchone()
+
     if merchant is None:
         session.pop("merchant_id", None)
         return redirect("/merchant/login")
@@ -10467,7 +10553,8 @@ def merchant_settings():
         merchant=merchant,
         total_products=total_products,
         total_orders=total_orders,
-        total_followers=total_followers
+        total_followers=total_followers,
+        notification_preferences=notification_preferences
     )
 
 
@@ -13123,6 +13210,7 @@ def checkout():
             ))
 
             order_id = cursor.lastrowid
+            out_of_stock_merchant_ids = set()
 
             for item in items:
 
@@ -13206,6 +13294,9 @@ def checkout():
                         item["product_id"]
                     ))
 
+                    if variant_total <= 0 and item["merchant_id"] is not None:
+                        out_of_stock_merchant_ids.add(item["merchant_id"])
+
                 else:
 
                     # المنتج القديم بدون ألوان أو مقاسات.
@@ -13237,6 +13328,14 @@ def checkout():
                                 f"{item['name']}. يرجى تحديث السلة والمحاولة مرة أخرى ❌"
                             )
                         )
+
+                    remaining_stock = conn.execute(
+                        "SELECT stock FROM products WHERE id = ?",
+                        (item["product_id"],)
+                    ).fetchone()
+
+                    if remaining_stock and remaining_stock["stock"] <= 0 and item["merchant_id"] is not None:
+                        out_of_stock_merchant_ids.add(item["merchant_id"])
 
             # إنشاء طلب مستقل لكل تاجر داخل الطلب
             for merchant_id, subtotal in merchant_totals.items():
@@ -13344,10 +13443,86 @@ def checkout():
                     f"لديك طلب جديد رقم #{order_id} 🔔"
                 ))
 
+            # إشعار داخلي للعميل المسجل بتأكيد استلام طلبه.
+            if customer_id:
+                conn.execute("""
+                    INSERT INTO notifications
+                    (customer_id, order_id, message)
+                    VALUES (?, ?, ?)
+                """, (
+                    customer_id,
+                    order_id,
+                    f"تم استلام طلبك رقم #{order_id} بنجاح 🔔"
+                ))
+
             conn.execute("""
                 DELETE FROM cart_items
                 WHERE session_id = ?
             """, (cart_session_id,))
+
+        # إرسال Push للتجار بعد نجاح حفظ الطلب وإغلاق المعاملة.
+        for merchant_id in merchant_ids:
+            try:
+                send_push_notification(
+                    merchant_id=merchant_id,
+                    title="MODR ONE",
+                    body=f"لديك طلب جديد رقم #{order_id} 🔔",
+                    url="/merchant/orders",
+                    category="new_orders"
+                )
+            except Exception as exc:
+                app.logger.warning(
+                    "Merchant order push failed for merchant %s: %s",
+                    merchant_id,
+                    exc
+                )
+
+        # Push عند نفاد مخزون منتجات التاجر بعد نجاح الطلب.
+        for inventory_merchant_id in sorted(out_of_stock_merchant_ids):
+            try:
+                send_push_notification(
+                    merchant_id=inventory_merchant_id,
+                    title="نفد مخزون أحد منتجاتك",
+                    body="وصل مخزون أحد منتجاتك إلى صفر. حدّث الكمية من لوحة التاجر.",
+                    url="/merchant/products",
+                    category="products_inventory"
+                )
+            except Exception as exc:
+                app.logger.warning(
+                    "Inventory depletion push failed for merchant %s: %s",
+                    inventory_merchant_id,
+                    exc
+                )
+
+        # Push عند استخدام كوبون التاجر في طلب ناجح.
+        if coupon is not None and coupon_discount > 0:
+            try:
+                send_push_notification(
+                    merchant_id=coupon["merchant_id"],
+                    title="تم استخدام كوبونك",
+                    body=f"تم استخدام كوبونك في الطلب رقم #{order_id}.",
+                    url="/merchant/orders",
+                    category="offers"
+                )
+            except Exception as exc:
+                app.logger.warning("Coupon usage push failed: %s", exc)
+
+        # Push لتأكيد الطلب للعميل المسجل.
+        if customer_id:
+            try:
+                send_push_notification(
+                    customer_id=customer_id,
+                    title="تم استلام طلبك بنجاح",
+                    body=f"طلبك رقم #{order_id} أصبح قيد المعالجة.",
+                    url="/customer/orders",
+                    category="orders"
+                )
+            except Exception as exc:
+                app.logger.warning(
+                    "Customer order confirmation push failed for order %s: %s",
+                    order_id,
+                    exc
+                )
 
         return redirect("/order/success/" + str(order_id))
 
@@ -13781,6 +13956,16 @@ def merchant_order_status(order_id):
         if merchant_order is None:
             return "الطلب غير موجود أو لا يخص هذا التاجر ❌", 404
 
+        previous_order = conn.execute("""
+            SELECT status
+            FROM orders
+            WHERE id = ?
+        """, (order_id,)).fetchone()
+
+        previous_overall_status = (
+            previous_order["status"] if previous_order else None
+        )
+
         if merchant_order["status"] == "ملغي" and new_status != "ملغي":
             return "الطلب ملغي ولا يمكن إعادة تفعيله ❌", 400
 
@@ -13863,6 +14048,12 @@ def merchant_order_status(order_id):
 
         active_statuses = [status for status in statuses if status != "ملغي"]
 
+        partial_cancellation = (
+            new_status == "ملغي"
+            and merchant_order["status"] != "ملغي"
+            and bool(active_statuses)
+        )
+
         if not active_statuses:
             overall_status = "ملغي"
         elif all(status == "تم التسليم" for status in active_statuses):
@@ -13888,8 +14079,19 @@ def merchant_order_status(order_id):
             WHERE id = ?
         """, (order_id,)).fetchone()["customer_id"]
 
-        if customer_id and merchant_order["status"] != new_status:
-            customer_message = f"تم تحديث حالة طلبك رقم #{order_id} إلى: {overall_status}"
+        if customer_id and (
+            previous_overall_status != overall_status or partial_cancellation
+        ):
+            if partial_cancellation:
+                customer_message = (
+                    f"تم إلغاء الجزء الخاص بأحد المتاجر من طلبك رقم #{order_id}."
+                )
+                if previous_overall_status != overall_status:
+                    customer_message += f" الحالة الإجمالية الآن: {overall_status}"
+            else:
+                customer_message = (
+                    f"تم تحديث حالة طلبك رقم #{order_id} إلى: {overall_status}"
+                )
 
             existing_notification = conn.execute("""
                 SELECT id
@@ -13914,6 +14116,34 @@ def merchant_order_status(order_id):
                     order_id,
                     customer_message
                 ))
+
+    # إرسال Push للعميل بعد نجاح تحديث الطلب، مع احترام إعداداته.
+    if customer_id and (
+        previous_overall_status != overall_status or partial_cancellation
+    ):
+        try:
+            push_category = (
+                "orders"
+                if partial_cancellation
+                else (
+                    "shipping"
+                    if overall_status in {"تم الشحن", "تم التسليم"}
+                    else "orders"
+                )
+            )
+            send_push_notification(
+                customer_id=customer_id,
+                title="MODR ONE",
+                body=customer_message,
+                url="/customer/orders",
+                category=push_category
+            )
+        except Exception as exc:
+            app.logger.warning(
+                "Customer order status push failed for order %s: %s",
+                order_id,
+                exc
+            )
 
     if new_status == "تم التسليم":
         should_issue_invoice = merchant_order["status"] != "تم التسليم"
@@ -14240,7 +14470,7 @@ def admin_product_delete(product_id):
 
 
 
-@app.route("/customer/account")
+@app.route("/customer/account", methods=["GET", "POST"])
 def customer_account():
     customer_id = session.get("customer_id")
 
@@ -14249,7 +14479,7 @@ def customer_account():
 
     with db() as conn:
         customer = conn.execute("""
-            SELECT id, name, phone, created_at
+            SELECT id, name, phone, country_code, created_at
             FROM customers
             WHERE id = ?
         """, (customer_id,)).fetchone()
@@ -14258,6 +14488,178 @@ def customer_account():
             session.pop("customer_id", None)
             session.pop("customer_name", None)
             return redirect("/customer/login")
+
+        if request.method == "POST":
+            action = request.form.get("action")
+
+            if action == "save_notification_preferences":
+                preferences = {
+                    "orders_enabled": int(request.form.get("orders_enabled") == "1"),
+                    "shipping_enabled": int(request.form.get("shipping_enabled") == "1"),
+                    "account_enabled": int(request.form.get("account_enabled") == "1"),
+                    "marketing_enabled": int(request.form.get("marketing_enabled") == "1"),
+                }
+
+                conn.execute("""
+                    INSERT OR IGNORE INTO push_notification_preferences (customer_id)
+                    VALUES (?)
+                """, (customer_id,))
+
+                conn.execute("""
+                    UPDATE push_notification_preferences
+                    SET orders_enabled = ?,
+                        shipping_enabled = ?,
+                        account_enabled = ?,
+                        marketing_enabled = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE customer_id = ?
+                """, (
+                    preferences["orders_enabled"],
+                    preferences["shipping_enabled"],
+                    preferences["account_enabled"],
+                    preferences["marketing_enabled"],
+                    customer_id
+                ))
+
+                conn.execute("""
+                    UPDATE push_subscriptions
+                    SET marketing_consent = ?,
+                        marketing_consent_at = CASE
+                            WHEN ? = 1 THEN CURRENT_TIMESTAMP
+                            ELSE NULL
+                        END
+                    WHERE customer_id = ?
+                      AND merchant_id IS NULL
+                """, (
+                    preferences["marketing_enabled"],
+                    preferences["marketing_enabled"],
+                    customer_id
+                ))
+
+                conn.commit()
+                return redirect("/customer/account?updated=notifications")
+
+            elif action == "update_profile":
+                new_name = request.form.get("name", "").strip()
+                raw_phone = request.form.get("phone", "").strip()
+                country_code = request.form.get(
+                    "country_code", customer["country_code"] or "+967"
+                ).strip()
+
+                if not new_name or len(new_name) > 100:
+                    return redirect("/customer/account?error=invalid_name")
+
+                normalized_phone = normalize_phone(raw_phone, country_code)
+                if not normalized_phone:
+                    return redirect("/customer/account?error=invalid_phone")
+
+                duplicate = conn.execute("""
+                    SELECT id FROM customers
+                    WHERE phone = ? AND id != ?
+                """, (normalized_phone, customer_id)).fetchone()
+
+                if duplicate:
+                    return redirect("/customer/account?error=phone_exists")
+
+                if (
+                    new_name == customer["name"]
+                    and normalized_phone == customer["phone"]
+                ):
+                    return redirect("/customer/account?updated=profile_unchanged")
+
+                conn.execute("""
+                    UPDATE customers
+                    SET name = ?, phone = ?, country_code = ?
+                    WHERE id = ?
+                """, (new_name, normalized_phone, country_code, customer_id))
+
+                conn.execute("""
+                    INSERT INTO notifications (customer_id, message)
+                    VALUES (?, ?)
+                """, (customer_id, "تم تحديث بيانات حسابك بنجاح."))
+
+                conn.commit()
+
+                session["customer_name"] = new_name
+
+                try:
+                    send_push_notification(
+                        customer_id=customer_id,
+                        title="تم تحديث بيانات حسابك",
+                        body="تم تحديث الاسم أو رقم الهاتف في حسابك.",
+                        url="/customer/account",
+                        category="account"
+                    )
+                except Exception:
+                    app.logger.exception("Customer profile update push failed")
+
+                return redirect("/customer/account?updated=profile")
+
+            elif action == "change_password":
+                current_password = request.form.get("current_password", "")
+                new_password = request.form.get("new_password", "")
+                confirm_password = request.form.get("confirm_password", "")
+
+                password_row = conn.execute("""
+                    SELECT password FROM customers WHERE id = ?
+                """, (customer_id,)).fetchone()
+
+                if not current_password or not new_password or not confirm_password:
+                    return redirect("/customer/account?error=password_required")
+
+                if not password_row or not check_password_hash(
+                    password_row["password"], current_password
+                ):
+                    return redirect("/customer/account?error=wrong_current_password")
+
+                if len(new_password) < 8:
+                    return redirect("/customer/account?error=weak_password")
+
+                if new_password != confirm_password:
+                    return redirect("/customer/account?error=password_mismatch")
+
+                if check_password_hash(password_row["password"], new_password):
+                    return redirect("/customer/account?error=same_password")
+
+                conn.execute("""
+                    UPDATE customers
+                    SET password = ?
+                    WHERE id = ?
+                """, (generate_password_hash(new_password), customer_id))
+
+                conn.execute("""
+                    INSERT INTO notifications (customer_id, message)
+                    VALUES (?, ?)
+                """, (customer_id, "تم تغيير كلمة مرور حسابك بنجاح."))
+
+                conn.commit()
+
+                try:
+                    send_push_notification(
+                        customer_id=customer_id,
+                        title="تم تغيير كلمة المرور",
+                        body="تم تغيير كلمة مرور حسابك بنجاح.",
+                        url="/customer/account",
+                        category="account"
+                    )
+                except Exception:
+                    app.logger.exception("Customer password change push failed")
+
+                return redirect("/customer/account?updated=password")
+
+            return "طلب غير صالح", 400
+
+        conn.execute("""
+            INSERT OR IGNORE INTO push_notification_preferences (customer_id)
+            VALUES (?)
+        """, (customer_id,))
+
+        notification_preferences = conn.execute("""
+            SELECT orders_enabled, shipping_enabled,
+                   account_enabled, marketing_enabled
+            FROM push_notification_preferences
+            WHERE customer_id = ?
+        """, (customer_id,)).fetchone()
 
         orders_count = conn.execute("""
             SELECT COUNT(*)
@@ -14271,11 +14673,25 @@ def customer_account():
             WHERE customer_id = ?
         """, (customer_id,)).fetchone() is not None
 
+    current_country_code = customer["country_code"] or "+967"
+    current_phone_input = customer["phone"]
+
+    try:
+        parsed_phone = phonenumbers.parse(customer["phone"], None)
+        current_country_code = "+" + str(parsed_phone.country_code)
+        current_phone_input = str(parsed_phone.national_number)
+    except Exception:
+        pass
+
     return render_template(
         "customer_account.html",
         customer=customer,
         orders_count=orders_count,
-        is_following=is_following
+        is_following=is_following,
+        notification_preferences=notification_preferences,
+        countries=get_country_codes(),
+        current_country_code=current_country_code,
+        current_phone_input=current_phone_input
     )
 
 # ==================== نظام الشكاوى ====================
@@ -14516,14 +14932,43 @@ def admin_complaint_update(complaint_id):
 # =========================
 
 
-def send_push_notification(customer_id=None, title="MODER ONE",
-                           body="لديك إشعار جديد", url="/"):
-    """إرسال Web Push باستخدام مفاتيح VAPID المخزنة في متغيرات البيئة."""
+def send_push_notification(customer_id=None, merchant_id=None,
+                           title="MODR ONE",
+                           body="لديك إشعار جديد", url="/",
+                           category=None):
+    """إرسال Push بعد التحقق من تفضيلات الحساب وموافقة التسويق."""
+
+    if (customer_id is None) == (merchant_id is None):
+        return 0
+
+    customer_categories = {
+        "orders": "orders_enabled",
+        "shipping": "shipping_enabled",
+        "account": "account_enabled",
+        "marketing": "marketing_enabled",
+    }
+    merchant_categories = {
+        "new_orders": "new_orders_enabled",
+        "order_updates": "order_updates_enabled",
+        "products_inventory": "products_inventory_enabled",
+        "offers": "offers_enabled",
+        "store_admin": "store_admin_enabled",
+    }
+
+    preferences = (
+        customer_categories if customer_id is not None
+        else merchant_categories
+    )
+    preference_column = preferences.get(category)
+
+    # منع أي إرسال غير مصنف أو غير معروف.
+    if not preference_column:
+        return 0
+
     private_key = os.environ.get("ASMAR_VAPID_PRIVATE_KEY", "").strip()
     vapid_sub = os.environ.get("ASMAR_VAPID_SUB", "").strip()
 
     if not private_key or not vapid_sub:
-        print("PUSH DEBUG: VAPID settings are missing")
         return 0
 
     try:
@@ -14533,21 +14978,51 @@ def send_push_notification(customer_id=None, title="MODER ONE",
         return 0
 
     with db() as conn:
-        if customer_id is None:
+        owner_column = "customer_id" if customer_id is not None else "merchant_id"
+        owner_id = customer_id if customer_id is not None else merchant_id
+
+        preference = conn.execute(
+            f"""
+            SELECT {preference_column}
+            FROM push_notification_preferences
+            WHERE {owner_column} = ?
+            """,
+            (owner_id,)
+        ).fetchone()
+
+        # الإعدادات غير الموجودة: غير التسويقية مفعلة افتراضياً،
+        # والتسويق مغلق افتراضياً.
+        enabled = (
+            preference[preference_column]
+            if preference else (0 if category == "marketing" else 1)
+        )
+
+        if not enabled:
+            return 0
+
+        if customer_id is not None:
             subscriptions = conn.execute("""
-                SELECT id, endpoint, p256dh, auth
-                FROM push_subscriptions
-            """).fetchall()
-        else:
-            subscriptions = conn.execute("""
-                SELECT id, endpoint, p256dh, auth
+                SELECT id, endpoint, p256dh, auth, marketing_consent
                 FROM push_subscriptions
                 WHERE customer_id = ?
+                  AND merchant_id IS NULL
+                  AND guest_id IS NULL
             """, (customer_id,)).fetchall()
+        else:
+            subscriptions = conn.execute("""
+                SELECT id, endpoint, p256dh, auth, marketing_consent
+                FROM push_subscriptions
+                WHERE merchant_id = ?
+                  AND customer_id IS NULL
+                  AND guest_id IS NULL
+            """, (merchant_id,)).fetchall()
 
     sent = 0
 
     for subscription in subscriptions:
+        if category == "marketing" and not subscription["marketing_consent"]:
+            continue
+
         subscription_info = {
             "endpoint": subscription["endpoint"],
             "keys": {
@@ -14565,9 +15040,7 @@ def send_push_notification(customer_id=None, title="MODER ONE",
                     "url": url
                 }, ensure_ascii=False),
                 vapid_private_key=private_key,
-                vapid_claims={
-                    "sub": vapid_sub
-                },
+                vapid_claims={"sub": vapid_sub},
                 ttl=86400
             )
             sent += 1
@@ -14603,6 +15076,628 @@ def send_push_notification(customer_id=None, title="MODER ONE",
     return sent
 
 
+def send_marketing_push_campaign(
+    campaign_key,
+    campaign_type,
+    title,
+    body,
+    url="/"
+):
+    """إرسال حملة تسويقية للعملاء والضيوف مع منع تكرار التسليم."""
+    campaign_key = str(campaign_key or "").strip()
+    campaign_type = str(campaign_type or "").strip()
+    title = str(title or "").strip()
+    body = str(body or "").strip()
+    url = str(url or "/").strip()
+
+    if (
+        not campaign_key or len(campaign_key) > 180
+        or not campaign_type or len(campaign_type) > 40
+        or not title or len(title) > 120
+        or not body or len(body) > 500
+        or not url or len(url) > 500
+    ):
+        return {"ok": False, "error": "invalid_campaign_data"}
+
+    if not url.startswith("/") or url.startswith("//"):
+        return {"ok": False, "error": "invalid_campaign_url"}
+
+    private_key = os.environ.get("ASMAR_VAPID_PRIVATE_KEY", "").strip()
+    vapid_sub = os.environ.get("ASMAR_VAPID_SUB", "").strip()
+
+    if not private_key or not vapid_sub:
+        return {"ok": False, "error": "missing_vapid_settings"}
+
+    try:
+        from pywebpush import webpush, WebPushException
+    except Exception as exc:
+        print("MARKETING PUSH: pywebpush unavailable:", exc)
+        return {"ok": False, "error": "pywebpush_unavailable"}
+
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO push_marketing_campaigns
+                (campaign_key, campaign_type, title, body, url)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(campaign_key) DO NOTHING
+        """, (campaign_key, campaign_type, title, body, url))
+
+        campaign = conn.execute("""
+            SELECT id, campaign_type, title, body, url, status
+            FROM push_marketing_campaigns
+            WHERE campaign_key = ?
+        """, (campaign_key,)).fetchone()
+
+        if not campaign:
+            return {"ok": False, "error": "campaign_creation_failed"}
+
+        if (
+            campaign["campaign_type"] != campaign_type
+            or campaign["title"] != title
+            or campaign["body"] != body
+            or campaign["url"] != url
+        ):
+            return {"ok": False, "error": "campaign_key_conflict"}
+
+        campaign_id = campaign["id"]
+        campaign_type = campaign["campaign_type"]
+
+        if campaign["status"] == "cancelled":
+            return {"ok": False, "error": "campaign_cancelled"}
+
+        subscriptions = conn.execute("""
+            SELECT
+                s.id, s.customer_id, s.guest_id,
+                s.endpoint, s.p256dh, s.auth
+            FROM push_subscriptions AS s
+            LEFT JOIN push_notification_preferences AS p
+                ON p.customer_id = s.customer_id
+            WHERE s.merchant_id IS NULL
+              AND s.marketing_consent = 1
+              AND (
+                    (
+                        s.customer_id IS NOT NULL
+                        AND s.guest_id IS NULL
+                        AND p.marketing_enabled = 1
+                    )
+                    OR
+                    (
+                        s.customer_id IS NULL
+                        AND s.guest_id IS NOT NULL
+                    )
+              )
+        """).fetchall()
+
+        for subscription in subscriptions:
+            recipient_type = (
+                "customer"
+                if subscription["customer_id"] is not None
+                else "guest"
+            )
+            owner_id = (
+                subscription["customer_id"]
+                if recipient_type == "customer"
+                else subscription["guest_id"]
+            )
+            recipient_key = f"{recipient_type}:{owner_id}"
+
+            conn.execute("""
+                INSERT INTO push_marketing_deliveries
+                    (
+                        campaign_id, subscription_id, endpoint,
+                        recipient_type, recipient_key
+                    )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(campaign_id, endpoint) DO NOTHING
+            """, (
+                campaign_id,
+                subscription["id"],
+                subscription["endpoint"],
+                recipient_type,
+                recipient_key
+            ))
+
+        conn.execute("""
+            UPDATE push_marketing_campaigns
+            SET status = 'processing',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (campaign_id,))
+
+    sent = 0
+    failed = 0
+    expired = 0
+    skipped = 0
+
+    with db() as conn:
+        pending_deliveries = conn.execute("""
+            SELECT id
+            FROM push_marketing_deliveries
+            WHERE campaign_id = ?
+              AND status IN ('pending', 'failed')
+              AND attempts < 3
+            ORDER BY id
+            LIMIT 50
+        """, (campaign_id,)).fetchall()
+
+    for delivery in pending_deliveries:
+        delivery_id = delivery["id"]
+
+        # حجز ذري يمنع عاملين من إرسال الاشتراك نفسه بالتزامن.
+        with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            if campaign_type.startswith("scheduled_"):
+                recipient = conn.execute("""
+                    SELECT
+                        d.recipient_key,
+                        d.recipient_type,
+                        s.customer_id,
+                        s.guest_id
+                    FROM push_marketing_deliveries AS d
+                    LEFT JOIN push_subscriptions AS s
+                        ON s.id = d.subscription_id
+                    WHERE d.id = ?
+                """, (delivery_id,)).fetchone()
+
+                recipient_key = (
+                    recipient["recipient_key"] if recipient else None
+                )
+
+                if not recipient_key and recipient:
+                    owner_id = (
+                        recipient["customer_id"]
+                        if recipient["recipient_type"] == "customer"
+                        else recipient["guest_id"]
+                    )
+                    if owner_id is not None:
+                        recipient_key = (
+                            f'{recipient["recipient_type"]}:{owner_id}'
+                        )
+                        conn.execute("""
+                            UPDATE push_marketing_deliveries
+                            SET recipient_key = ?
+                            WHERE id = ?
+                        """, (recipient_key, delivery_id))
+
+                if recipient_key:
+                    yemen_day = (
+                        datetime.utcnow() + timedelta(hours=3)
+                    ).date()
+                    day_start_utc = (
+                        datetime.combine(yemen_day, datetime.min.time())
+                        - timedelta(hours=3)
+                    )
+                    day_end_utc = day_start_utc + timedelta(days=1)
+
+                    day_start = day_start_utc.strftime("%Y-%m-%d %H:%M:%S")
+                    day_end = day_end_utc.strftime("%Y-%m-%d %H:%M:%S")
+
+                    previous_campaigns = conn.execute("""
+                        SELECT COUNT(DISTINCT d.campaign_id) AS total
+                        FROM push_marketing_deliveries AS d
+                        JOIN push_marketing_campaigns AS c
+                            ON c.id = d.campaign_id
+                        WHERE d.recipient_key = ?
+                          AND c.campaign_type LIKE 'scheduled_%'
+                          AND d.status IN ('sent', 'sending')
+                          AND COALESCE(d.sent_at, d.updated_at) >= ?
+                          AND COALESCE(d.sent_at, d.updated_at) < ?
+                          AND d.campaign_id != ?
+                    """, (
+                        recipient_key,
+                        day_start,
+                        day_end,
+                        campaign_id
+                    )).fetchone()["total"]
+
+                    if previous_campaigns >= 2:
+                        conn.execute("""
+                            UPDATE push_marketing_deliveries
+                            SET status = 'expired',
+                                last_error = 'daily_marketing_cap_reached',
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE id = ?
+                              AND status IN ('pending', 'failed')
+                        """, (delivery_id,))
+                        expired += 1
+                        continue
+
+            claimed = conn.execute("""
+                UPDATE push_marketing_deliveries
+                SET status = 'sending',
+                    attempts = attempts + 1,
+                    last_error = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                  AND status IN ('pending', 'failed')
+            """, (delivery_id,))
+
+            if claimed.rowcount != 1:
+                skipped += 1
+                continue
+
+            subscription = conn.execute("""
+                SELECT
+                    d.subscription_id,
+                    d.endpoint,
+                    d.recipient_type,
+                    s.customer_id,
+                    s.guest_id,
+                    s.merchant_id,
+                    s.marketing_consent,
+                    s.p256dh,
+                    s.auth,
+                    p.marketing_enabled
+                FROM push_marketing_deliveries AS d
+                LEFT JOIN push_subscriptions AS s
+                    ON s.id = d.subscription_id
+                LEFT JOIN push_notification_preferences AS p
+                    ON p.customer_id = s.customer_id
+                WHERE d.id = ?
+            """, (delivery_id,)).fetchone()
+
+        if (
+            not subscription
+            or not subscription["subscription_id"]
+            or not subscription["p256dh"]
+            or not subscription["auth"]
+        ):
+            with db() as conn:
+                conn.execute("""
+                    UPDATE push_marketing_deliveries
+                    SET status = 'expired',
+                        last_error = 'subscription_missing',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND status = 'sending'
+                """, (delivery_id,))
+            expired += 1
+            continue
+
+        is_guest_recipient = (
+            subscription["recipient_type"] == "guest"
+            and subscription["customer_id"] is None
+            and subscription["guest_id"] is not None
+            and subscription["merchant_id"] is None
+            and subscription["marketing_consent"] == 1
+        )
+        is_customer_recipient = (
+            subscription["recipient_type"] == "customer"
+            and subscription["customer_id"] is not None
+            and subscription["guest_id"] is None
+            and subscription["merchant_id"] is None
+            and subscription["marketing_consent"] == 1
+            and subscription["marketing_enabled"] == 1
+        )
+
+        if not (is_guest_recipient or is_customer_recipient):
+            with db() as conn:
+                conn.execute("""
+                    UPDATE push_marketing_deliveries
+                    SET status = 'expired',
+                        last_error = 'marketing_consent_revoked',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND status = 'sending'
+                """, (delivery_id,))
+            expired += 1
+            continue
+
+        subscription_info = {
+            "endpoint": subscription["endpoint"],
+            "keys": {
+                "p256dh": subscription["p256dh"],
+                "auth": subscription["auth"]
+            }
+        }
+
+        try:
+            webpush(
+                subscription_info=subscription_info,
+                data=json.dumps({
+                    "title": title,
+                    "body": body,
+                    "url": url
+                }, ensure_ascii=False),
+                vapid_private_key=private_key,
+                vapid_claims={"sub": vapid_sub},
+                ttl=86400
+            )
+
+            with db() as conn:
+                conn.execute("""
+                    UPDATE push_marketing_deliveries
+                    SET status = 'sent',
+                        sent_at = CURRENT_TIMESTAMP,
+                        last_error = NULL,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND status = 'sending'
+                """, (delivery_id,))
+            sent += 1
+
+        except WebPushException as exc:
+            status_code = getattr(
+                getattr(exc, "response", None),
+                "status_code",
+                None
+            )
+
+            with db() as conn:
+                if status_code in (404, 410):
+                    conn.execute(
+                        "DELETE FROM push_subscriptions WHERE id = ?",
+                        (subscription["subscription_id"],)
+                    )
+                    delivery_status = "expired"
+                    expired += 1
+                else:
+                    delivery_status = "failed"
+                    failed += 1
+
+                conn.execute("""
+                    UPDATE push_marketing_deliveries
+                    SET status = ?,
+                        last_error = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND status = 'sending'
+                """, (
+                    delivery_status,
+                    str(status_code or "webpush_error")[:500],
+                    delivery_id
+                ))
+
+            print(
+                "MARKETING PUSH: delivery failed",
+                delivery_id,
+                status_code,
+                exc
+            )
+
+        except Exception as exc:
+            with db() as conn:
+                conn.execute("""
+                    UPDATE push_marketing_deliveries
+                    SET status = 'failed',
+                        last_error = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND status = 'sending'
+                """, (str(exc)[:500], delivery_id))
+
+            failed += 1
+            print("MARKETING PUSH: unexpected error:", delivery_id, exc)
+
+    with db() as conn:
+        counts = {
+            row["status"]: row["total"]
+            for row in conn.execute("""
+                SELECT status, COUNT(*) AS total
+                FROM push_marketing_deliveries
+                WHERE campaign_id = ?
+                GROUP BY status
+            """, (campaign_id,)).fetchall()
+        }
+
+        sent_count = counts.get("sent", 0)
+        failed_count = counts.get("failed", 0)
+        expired_count = counts.get("expired", 0)
+
+        if counts.get("sending", 0) or counts.get("pending", 0):
+            final_status = "processing"
+        elif sent_count and (failed_count or expired_count):
+            final_status = "partial"
+        elif sent_count:
+            final_status = "sent"
+        else:
+            final_status = "failed"
+
+        conn.execute("""
+            UPDATE push_marketing_campaigns
+            SET status = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (final_status, campaign_id))
+
+    return {
+        "ok": final_status != "failed",
+        "campaign_id": campaign_id,
+        "status": final_status,
+        "sent": sent,
+        "failed": failed,
+        "expired": expired,
+        "skipped": skipped,
+        "delivery_statuses": counts
+    }
+
+
+
+
+def modr_push_build_daily_campaign(conn, local_now, utc_now):
+    """إنشاء حملة يومية من محتوى نشط وصالح فقط."""
+    if local_now.hour not in (10, 18):
+        return None
+
+    slot = local_now.hour
+    campaign_key = f"daily:{local_now:%Y-%m-%d}:{slot:02d}"
+    scheduled_at = (
+        local_now.replace(hour=slot, minute=0, second=0, microsecond=0)
+        - timedelta(hours=3)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+
+    local_stamp = local_now.strftime("%Y-%m-%d %H:%M:%S")
+    content = None
+
+    offer = conn.execute("""
+        SELECT o.title, p.id AS product_id, p.name AS product_name
+        FROM merchant_offers AS o
+        JOIN merchant_offer_products AS op ON op.offer_id = o.id
+        JOIN products AS p ON p.id = op.product_id
+        WHERE o.status = 'active'
+          AND datetime(o.starts_at) <= datetime(?)
+          AND datetime(o.ends_at) > datetime(?)
+          AND p.status = 'active'
+          AND p.stock > 0
+        ORDER BY datetime(o.ends_at), o.id DESC
+        LIMIT 1
+    """, (local_stamp, local_stamp)).fetchone()
+
+    if offer:
+        content = (
+            "scheduled_offer",
+            "عرض متاح الآن: " + str(offer["title"]),
+            "اكتشف المنتج المشمول في العرض: " + str(offer["product_name"]),
+            f'/product/{offer["product_id"]}'
+        )
+
+    if content is None:
+        coupon = conn.execute("""
+            SELECT code, discount_type, discount_value
+            FROM merchant_coupons
+            WHERE active = 1
+              AND (starts_at IS NULL OR starts_at = ''
+                   OR datetime(starts_at) <= datetime(?))
+              AND (ends_at IS NULL OR ends_at = ''
+                   OR datetime(ends_at) > datetime(?))
+              AND (max_uses IS NULL OR usage_count < max_uses)
+            ORDER BY datetime(ends_at), id DESC
+            LIMIT 1
+        """, (local_stamp, local_stamp)).fetchone()
+
+        if coupon:
+            content = (
+                "scheduled_coupon",
+                "كوبون خصم متاح",
+                "استخدم الكوبون " + str(coupon["code"]) +
+                " عند إتمام طلبك.",
+                "/"
+            )
+
+    if content is None:
+        promotion = conn.execute("""
+            SELECT p.id, p.name
+            FROM merchant_promotions AS m
+            JOIN products AS p ON p.id = m.product_id
+            WHERE m.status = 'active'
+              AND datetime(m.starts_at) <= datetime(?)
+              AND datetime(m.ends_at) > datetime(?)
+              AND p.status = 'active'
+              AND p.stock > 0
+            ORDER BY datetime(m.ends_at), m.id DESC
+            LIMIT 1
+        """, (local_stamp, local_stamp)).fetchone()
+
+        if promotion:
+            content = (
+                "scheduled_promotion",
+                "منتج مميز في MODR ONE",
+                "اكتشف المنتج: " + str(promotion["name"]),
+                f'/product/{promotion["id"]}'
+            )
+
+    if content is None:
+        product = conn.execute("""
+            SELECT id, name
+            FROM products
+            WHERE status = 'active' AND stock > 0
+            ORDER BY id DESC
+            LIMIT 1
+        """).fetchone()
+
+        if product:
+            content = (
+                "scheduled_product",
+                "اكتشف منتجات MODR ONE",
+                "قد يعجبك هذا المنتج: " + str(product["name"]),
+                f'/product/{product["id"]}'
+            )
+
+    if content is None:
+        return None
+
+    campaign_type, title, body, url = content
+
+    conn.execute("""
+        INSERT INTO push_marketing_campaigns
+            (campaign_key, campaign_type, title, body, url, scheduled_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(campaign_key) DO NOTHING
+    """, (
+        campaign_key, campaign_type, title[:120],
+        body[:500], url, scheduled_at
+    ))
+
+    return campaign_key
+
+
+@app.route("/internal/modr-push/process", methods=["POST"])
+def modr_push_internal_process():
+    expected_secret = os.environ.get("MODR_PUSH_CRON_SECRET", "")
+    provided_secret = request.headers.get("X-MODR-PUSH-CRON-SECRET", "")
+
+    if len(expected_secret) < 32:
+        return jsonify({
+            "ok": False,
+            "error": "Push cron authentication is not configured."
+        }), 503
+
+    if not provided_secret or not hmac.compare_digest(
+        provided_secret, expected_secret
+    ):
+        return jsonify({"ok": False, "error": "Unauthorized."}), 401
+
+    utc_now = datetime.utcnow()
+    local_now = utc_now + timedelta(hours=3)
+    utc_stamp = utc_now.strftime("%Y-%m-%d %H:%M:%S")
+
+    with db() as conn:
+        created_key = modr_push_build_daily_campaign(
+            conn, local_now, utc_now
+        )
+
+        campaign = conn.execute("""
+            SELECT id, campaign_key, campaign_type, title, body, url
+            FROM push_marketing_campaigns
+            WHERE scheduled_at IS NOT NULL
+              AND datetime(scheduled_at) <= datetime(?)
+              AND status IN ('pending', 'processing', 'partial', 'failed')
+              AND (
+                  status = 'pending'
+                  OR EXISTS (
+                      SELECT 1
+                      FROM push_marketing_deliveries AS d
+                      WHERE d.campaign_id = push_marketing_campaigns.id
+                        AND (
+                            d.status = 'pending'
+                            OR (d.status = 'failed' AND d.attempts < 3)
+                        )
+                  )
+              )
+            ORDER BY datetime(scheduled_at), id
+            LIMIT 1
+        """, (utc_stamp,)).fetchone()
+
+    if not campaign:
+        return jsonify({
+            "ok": True,
+            "created_campaign": bool(created_key),
+            "processed": False,
+            "message": "No due campaign deliveries."
+        }), 200
+
+    result = send_marketing_push_campaign(
+        campaign["campaign_key"],
+        campaign["campaign_type"],
+        campaign["title"],
+        campaign["body"],
+        campaign["url"]
+    )
+
+    return jsonify({
+        "ok": bool(result.get("ok")),
+        "created_campaign": bool(created_key),
+        "processed": True,
+        "result": result
+    }), (200 if result.get("ok") else 500)
+
+
 def send_product_push_notifications_async(
     customer_ids,
     product_id,
@@ -14615,7 +15710,8 @@ def send_product_push_notifications_async(
                 customer_id=customer_id,
                 title="MODR ONE",
                 body="تمت إضافة منتج جديد إلى المتجر.",
-                url=f"/product/{product_id}"
+                url=f"/product/{product_id}",
+                category="marketing"
             )
         except Exception as exc:
             print(
@@ -14625,40 +15721,224 @@ def send_product_push_notifications_async(
             )
 
 
+def claim_guest_push_subscriptions_for_customer(customer_id):
+    guest_id = session.get("visitor_id")
+    if not guest_id or not customer_id:
+        return 0
+
+    with db() as conn:
+        preference = conn.execute("""
+            SELECT marketing_enabled
+            FROM push_notification_preferences
+            WHERE customer_id = ?
+        """, (customer_id,)).fetchone()
+
+        marketing_enabled = (
+            int(preference["marketing_enabled"])
+            if preference else 0
+        )
+
+        result = conn.execute("""
+            UPDATE push_subscriptions
+            SET customer_id = ?,
+                guest_id = NULL,
+                marketing_consent = ?,
+                marketing_consent_at = CASE
+                    WHEN ? = 1 THEN CURRENT_TIMESTAMP
+                    ELSE NULL
+                END
+            WHERE guest_id = ?
+              AND customer_id IS NULL
+              AND merchant_id IS NULL
+        """, (
+            customer_id,
+            marketing_enabled,
+            marketing_enabled,
+            guest_id
+        ))
+
+    return result.rowcount
+
+
 @app.route("/api/push/subscribe", methods=["POST"])
 def push_subscribe():
     customer_id = session.get("customer_id")
+    merchant_id = session.get("merchant_id")
+    guest_id = None
 
-    if not customer_id:
+    if customer_id and merchant_id:
         return jsonify({
             "ok": False,
-            "error": "يجب تسجيل الدخول أولًا."
+            "error": "لا يمكن ربط الاشتراك بأكثر من نوع حساب."
         }), 401
 
-    data = request.get_json(silent=True) or {}
+    if merchant_id and not merchant_is_active():
+        return jsonify({
+            "ok": False,
+            "error": "حساب التاجر غير نشط."
+        }), 403
+
+    if not customer_id and not merchant_id:
+        guest_id = session.get("visitor_id")
+        if not guest_id:
+            guest_id = str(uuid.uuid4())
+            session["visitor_id"] = guest_id
+            session.modified = True
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({
+            "ok": False,
+            "error": "بيانات الاشتراك غير صالحة."
+        }), 400
+
     endpoint = str(data.get("endpoint", "")).strip()
     keys = data.get("keys") or {}
+    if not isinstance(keys, dict):
+        keys = {}
+
     p256dh = str(keys.get("p256dh", "")).strip()
     auth = str(keys.get("auth", "")).strip()
 
-    if not endpoint or not p256dh or not auth:
+    if (
+        not endpoint or len(endpoint) > 4096
+        or not p256dh or len(p256dh) > 512
+        or not auth or len(auth) > 512
+    ):
         return jsonify({
             "ok": False,
-            "error": "بيانات الاشتراك غير مكتملة."
+            "error": "بيانات الاشتراك غير مكتملة أو غير صالحة."
         }), 400
 
     with db() as conn:
+        marketing_enabled = 0
+
+        if customer_id:
+            preference = conn.execute("""
+                SELECT marketing_enabled
+                FROM push_notification_preferences
+                WHERE customer_id = ?
+            """, (customer_id,)).fetchone()
+
+            marketing_enabled = (
+                int(preference["marketing_enabled"])
+                if preference else 0
+            )
+
         conn.execute("""
-            INSERT INTO push_subscriptions
-                (customer_id, endpoint, p256dh, auth)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO push_subscriptions (
+                customer_id, merchant_id, guest_id,
+                endpoint, p256dh, auth,
+                marketing_consent, marketing_consent_at
+            )
+            VALUES (
+                ?, ?, ?, ?, ?, ?, ?,
+                CASE WHEN ? = 1 THEN CURRENT_TIMESTAMP ELSE NULL END
+            )
             ON CONFLICT(endpoint) DO UPDATE SET
                 customer_id = excluded.customer_id,
+                merchant_id = excluded.merchant_id,
+                guest_id = excluded.guest_id,
                 p256dh = excluded.p256dh,
-                auth = excluded.auth
-        """, (customer_id, endpoint, p256dh, auth))
+                auth = excluded.auth,
+                marketing_consent = CASE
+                    WHEN excluded.customer_id IS NOT NULL
+                        THEN excluded.marketing_consent
+                    WHEN excluded.merchant_id IS NOT NULL
+                        THEN 0
+                    WHEN push_subscriptions.customer_id IS NOT NULL
+                         OR push_subscriptions.merchant_id IS NOT NULL
+                        THEN 0
+                    ELSE push_subscriptions.marketing_consent
+                END,
+                marketing_consent_at = CASE
+                    WHEN excluded.customer_id IS NOT NULL
+                        THEN excluded.marketing_consent_at
+                    WHEN excluded.merchant_id IS NOT NULL
+                        THEN NULL
+                    WHEN push_subscriptions.customer_id IS NOT NULL
+                         OR push_subscriptions.merchant_id IS NOT NULL
+                        THEN NULL
+                    ELSE push_subscriptions.marketing_consent_at
+                END
+        """, (
+            customer_id,
+            merchant_id,
+            guest_id,
+            endpoint,
+            p256dh,
+            auth,
+            marketing_enabled,
+            marketing_enabled
+        ))
 
     return jsonify({"ok": True})
+
+
+
+@app.route("/api/push/marketing-consent", methods=["GET", "POST"])
+def push_guest_marketing_consent():
+    if session.get("customer_id") or session.get("merchant_id"):
+        return jsonify({
+            "ok": False,
+            "error": "هذا الخيار مخصص لاشتراكات الزوار."
+        }), 403
+
+    guest_id = session.get("visitor_id")
+
+    if request.method == "GET":
+        if not guest_id:
+            return jsonify({"ok": True, "consent": False})
+
+        with db() as conn:
+            row = conn.execute("""
+                SELECT COALESCE(MAX(marketing_consent), 0) AS consent
+                FROM push_subscriptions
+                WHERE guest_id = ?
+                  AND customer_id IS NULL
+                  AND merchant_id IS NULL
+            """, (guest_id,)).fetchone()
+
+        return jsonify({
+            "ok": True,
+            "consent": bool(row["consent"]) if row else False
+        })
+
+    if not guest_id:
+        return jsonify({
+            "ok": False,
+            "error": "فعّل اشتراك الإشعارات أولاً."
+        }), 400
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or type(data.get("consent")) is not bool:
+        return jsonify({
+            "ok": False,
+            "error": "قيمة الموافقة غير صالحة."
+        }), 400
+
+    consent = int(data["consent"])
+
+    with db() as conn:
+        result = conn.execute("""
+            UPDATE push_subscriptions
+            SET marketing_consent = ?,
+                marketing_consent_at = CASE
+                    WHEN ? = 1 THEN CURRENT_TIMESTAMP
+                    ELSE NULL
+                END
+            WHERE guest_id = ?
+              AND customer_id IS NULL
+              AND merchant_id IS NULL
+        """, (consent, consent, guest_id))
+
+    if result.rowcount < 1:
+        return jsonify({
+            "ok": False,
+            "error": "لم يتم العثور على اشتراك إشعارات للزائر."
+        }), 409
+
+    return jsonify({"ok": True, "consent": bool(consent)})
 
 
 @app.route("/modr-ai")

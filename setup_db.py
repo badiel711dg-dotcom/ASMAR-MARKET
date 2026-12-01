@@ -9,6 +9,7 @@ os.makedirs(STORAGE_DIR, exist_ok=True)
 
 def setup_database():
     conn = sqlite3.connect(DATABASE_PATH)
+    conn.row_factory = sqlite3.Row
 
     try:
         conn.execute("PRAGMA foreign_keys = ON")
@@ -1350,6 +1351,187 @@ def setup_database():
             FOREIGN KEY (merchant_id)
                 REFERENCES merchants(id) ON DELETE CASCADE
         );
+        """)
+
+        # Merchant Web Push migration: preserve existing customer subscriptions.
+        push_columns = {
+            row[1]
+            for row in conn.execute(
+                "PRAGMA table_info(push_subscriptions)"
+            ).fetchall()
+        }
+        if "merchant_id" not in push_columns:
+            conn.execute(
+                "ALTER TABLE push_subscriptions ADD COLUMN merchant_id INTEGER"
+            )
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_push_subscriptions_merchant
+            ON push_subscriptions(merchant_id)
+        """)
+
+        # Guest Web Push migration: keep anonymous subscriptions separate.
+        push_columns = {
+            row[1]
+            for row in conn.execute(
+                "PRAGMA table_info(push_subscriptions)"
+            ).fetchall()
+        }
+        if "guest_id" not in push_columns:
+            conn.execute(
+                "ALTER TABLE push_subscriptions ADD COLUMN guest_id TEXT"
+            )
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_push_subscriptions_guest
+            ON push_subscriptions(guest_id)
+        """)
+
+        # Explicit opt-in for marketing notifications.
+        push_columns = {
+            row[1]
+            for row in conn.execute(
+                "PRAGMA table_info(push_subscriptions)"
+            ).fetchall()
+        }
+        if "marketing_consent" not in push_columns:
+            conn.execute("""
+                ALTER TABLE push_subscriptions
+                ADD COLUMN marketing_consent INTEGER NOT NULL DEFAULT 0
+                    CHECK (marketing_consent IN (0, 1))
+            """)
+        if "marketing_consent_at" not in push_columns:
+            conn.execute("""
+                ALTER TABLE push_subscriptions
+                ADD COLUMN marketing_consent_at TEXT
+            """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_push_subscriptions_marketing
+            ON push_subscriptions(marketing_consent, merchant_id)
+        """)
+
+        # Account-level notification preferences for customers and merchants.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS push_notification_preferences (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_id INTEGER UNIQUE,
+                merchant_id INTEGER UNIQUE,
+
+                orders_enabled INTEGER NOT NULL DEFAULT 1
+                    CHECK (orders_enabled IN (0, 1)),
+                shipping_enabled INTEGER NOT NULL DEFAULT 1
+                    CHECK (shipping_enabled IN (0, 1)),
+                account_enabled INTEGER NOT NULL DEFAULT 1
+                    CHECK (account_enabled IN (0, 1)),
+
+                new_orders_enabled INTEGER NOT NULL DEFAULT 1
+                    CHECK (new_orders_enabled IN (0, 1)),
+                order_updates_enabled INTEGER NOT NULL DEFAULT 1
+                    CHECK (order_updates_enabled IN (0, 1)),
+                products_inventory_enabled INTEGER NOT NULL DEFAULT 1
+                    CHECK (products_inventory_enabled IN (0, 1)),
+                offers_enabled INTEGER NOT NULL DEFAULT 1
+                    CHECK (offers_enabled IN (0, 1)),
+                store_admin_enabled INTEGER NOT NULL DEFAULT 1
+                    CHECK (store_admin_enabled IN (0, 1)),
+
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+                CHECK (
+                    (customer_id IS NOT NULL AND merchant_id IS NULL)
+                    OR
+                    (customer_id IS NULL AND merchant_id IS NOT NULL)
+                ),
+
+                FOREIGN KEY (customer_id)
+                    REFERENCES customers(id) ON DELETE CASCADE,
+                FOREIGN KEY (merchant_id)
+                    REFERENCES merchants(id) ON DELETE CASCADE
+            )
+        """)
+
+        # Customer account-level marketing opt-in (disabled by default).
+        preference_columns = {
+            row[1]
+            for row in conn.execute(
+                "PRAGMA table_info(push_notification_preferences)"
+            ).fetchall()
+        }
+        if "marketing_enabled" not in preference_columns:
+            conn.execute("""
+                ALTER TABLE push_notification_preferences
+                ADD COLUMN marketing_enabled INTEGER NOT NULL DEFAULT 0
+                    CHECK (marketing_enabled IN (0, 1))
+            """)
+
+        # Marketing Push campaigns and per-subscription delivery deduplication.
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS push_marketing_campaigns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            campaign_key TEXT NOT NULL UNIQUE,
+            campaign_type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            url TEXT NOT NULL DEFAULT '/',
+            scheduled_at TEXT,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN (
+                    'pending', 'processing', 'sent',
+                    'partial', 'failed', 'cancelled'
+                )),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_push_marketing_campaigns_schedule
+            ON push_marketing_campaigns(status, scheduled_at);
+
+        CREATE TABLE IF NOT EXISTS push_marketing_deliveries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            campaign_id INTEGER NOT NULL,
+            subscription_id INTEGER,
+            endpoint TEXT NOT NULL,
+            recipient_type TEXT NOT NULL
+                CHECK (recipient_type IN ('customer', 'guest')),
+            recipient_key TEXT,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN (
+                    'pending', 'sending', 'sent', 'failed', 'expired'
+                )),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            sent_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(campaign_id, endpoint),
+            FOREIGN KEY (campaign_id)
+                REFERENCES push_marketing_campaigns(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_push_marketing_deliveries_campaign
+            ON push_marketing_deliveries(campaign_id, status);
+
+        CREATE INDEX IF NOT EXISTS idx_push_marketing_deliveries_endpoint
+            ON push_marketing_deliveries(endpoint);
+        """)
+
+        delivery_columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(push_marketing_deliveries)"
+            ).fetchall()
+        }
+
+        if "recipient_key" not in delivery_columns:
+            conn.execute(
+                "ALTER TABLE push_marketing_deliveries ADD COLUMN recipient_key TEXT"
+            )
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_push_marketing_recipient_day
+            ON push_marketing_deliveries(recipient_key, status, sent_at)
         """)
 
         conn.commit()

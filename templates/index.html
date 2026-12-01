@@ -5772,11 +5772,10 @@ document.addEventListener("DOMContentLoaded", function () {
 (function () {
     const vapidPublicKey = {{ vapid_public_key|tojson }};
     const csrfToken = {{ csrf_token|tojson }};
+    const merchantId = {{ session.get("merchant_id")|tojson }};
     const customerId = {{ session.get("customer_id")|tojson }};
 
-    if (!customerId || !vapidPublicKey) {
-        return;
-    }
+    if (merchantId || customerId || !vapidPublicKey) return;
 
     if (!("serviceWorker" in navigator) ||
         !("PushManager" in window) ||
@@ -5791,54 +5790,211 @@ document.addEventListener("DOMContentLoaded", function () {
             .replace(/_/g, "/");
 
         const rawData = window.atob(base64);
-        return Uint8Array.from([...rawData].map(char => char.charCodeAt(0)));
+        return Uint8Array.from(
+            [...rawData].map(char => char.charCodeAt(0))
+        );
     }
 
-    async function enableAsmarNotifications() {
-        try {
-            const registration = await navigator.serviceWorker.register("/sw.js");
+    async function savePushSubscription() {
+        const registration = await navigator.serviceWorker.register("/sw.js");
 
-            let permission = Notification.permission;
+        let subscription = await registration.pushManager.getSubscription();
 
-            if (permission === "default") {
-                permission = await Notification.requestPermission();
-            }
-
-            if (permission !== "granted") {
-                return;
-            }
-
-            let subscription = await registration.pushManager.getSubscription();
-
-            if (!subscription) {
-                subscription = await registration.pushManager.subscribe({
-                    userVisibleOnly: true,
-                    applicationServerKey: urlBase64ToUint8Array(vapidPublicKey)
-                });
-            }
-
-            const response = await fetch("/api/push/subscribe", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "X-CSRFToken": csrfToken
-                },
-                body: JSON.stringify(subscription.toJSON())
+        if (!subscription) {
+            subscription = await registration.pushManager.subscribe({
+                userVisibleOnly: true,
+                applicationServerKey: urlBase64ToUint8Array(vapidPublicKey)
             });
+        }
 
+        const response = await fetch("/api/push/subscribe", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-CSRFToken": csrfToken
+            },
+            body: JSON.stringify(subscription.toJSON())
+        });
+
+        const data = await response.json();
+
+        if (!response.ok || !data.ok) {
+            throw new Error(data.error || "Push subscription failed");
+        }
+
+        return true;
+    }
+
+    async function showGuestMarketingConsent() {
+        let currentConsent = false;
+
+        try {
+            const response = await fetch(
+                "/api/push/marketing-consent",
+                { cache: "no-store" }
+            );
             const data = await response.json();
 
-            if (!data.ok) {
-                console.error("Push subscription failed:", data.error);
+            if (!response.ok || !data.ok) {
+                throw new Error(data.error || "Consent status unavailable");
+            }
+
+            currentConsent = Boolean(data.consent);
+        } catch (error) {
+            console.error("Guest marketing consent load error:", error);
+            return;
+        }
+
+        let panel = document.getElementById("modr-guest-marketing-consent");
+        if (panel) panel.remove();
+
+        panel = document.createElement("label");
+        panel.id = "modr-guest-marketing-consent";
+
+        Object.assign(panel.style, {
+            position: "fixed",
+            left: "14px",
+            bottom: "145px",
+            zIndex: "9989",
+            display: "flex",
+            alignItems: "center",
+            gap: "9px",
+            maxWidth: "min(330px, calc(100vw - 28px))",
+            padding: "12px 14px",
+            border: "1px solid #C5A059",
+            borderRadius: "14px",
+            background: "#FDFBF7",
+            color: "#35251F",
+            fontFamily: "inherit",
+            fontSize: "12px",
+            lineHeight: "1.7",
+            boxShadow: "0 3px 14px rgba(40,27,23,.15)",
+            cursor: "pointer"
+        });
+
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = currentConsent;
+        checkbox.style.accentColor = "#A9826B";
+        checkbox.style.width = "18px";
+        checkbox.style.height = "18px";
+        checkbox.style.flexShrink = "0";
+
+        const text = document.createElement("span");
+        text.textContent =
+            "أوافق على استقبال عروض وتحديثات MODR ONE التسويقية.";
+
+        checkbox.addEventListener("change", async function () {
+            checkbox.disabled = true;
+
+            try {
+                const response = await fetch(
+                    "/api/push/marketing-consent",
+                    {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            "X-CSRFToken": csrfToken
+                        },
+                        body: JSON.stringify({
+                            consent: checkbox.checked
+                        })
+                    }
+                );
+
+                const data = await response.json();
+
+                if (!response.ok || !data.ok) {
+                    throw new Error(data.error || "Consent update failed");
+                }
+            } catch (error) {
+                console.error("Guest marketing consent error:", error);
+                checkbox.checked = !checkbox.checked;
+                alert("تعذّر حفظ اختيارك. حاول مرة أخرى.");
+            } finally {
+                checkbox.disabled = false;
+            }
+        });
+
+        panel.appendChild(checkbox);
+        panel.appendChild(text);
+        document.body.appendChild(panel);
+    }
+
+    function showPushOptInButton() {
+        if (document.getElementById("modr-push-optin")) return;
+
+        const button = document.createElement("button");
+        button.id = "modr-push-optin";
+        button.type = "button";
+        button.textContent = "تفعيل إشعارات MODR ONE";
+        button.setAttribute("aria-label", "تفعيل إشعارات MODR ONE");
+
+        Object.assign(button.style, {
+            position: "fixed",
+            left: "14px",
+            bottom: "90px",
+            zIndex: "9990",
+            padding: "11px 16px",
+            border: "1px solid #C5A059",
+            borderRadius: "24px",
+            background: "#FDFBF7",
+            color: "#594532",
+            fontFamily: "inherit",
+            fontSize: "13px",
+            fontWeight: "700",
+            boxShadow: "0 3px 14px rgba(40,27,23,.15)",
+            cursor: "pointer"
+        });
+
+        button.addEventListener("click", async function () {
+            if (button.disabled) return;
+
+            button.disabled = true;
+            button.textContent = "جارٍ التفعيل...";
+
+            try {
+                const permission = await Notification.requestPermission();
+
+                if (permission !== "granted") {
+                    button.textContent = "لم يتم السماح بالإشعارات";
+                    button.disabled = false;
+                    return;
+                }
+
+                await savePushSubscription();
+                button.remove();
+                await showGuestMarketingConsent();
+            } catch (error) {
+                console.error("MODR ONE push error:", error);
+                button.textContent = "تعذّر التفعيل، حاول مجدداً";
+                button.disabled = false;
+            }
+        });
+
+        document.body.appendChild(button);
+    }
+
+    async function initializePush() {
+        try {
+            if (Notification.permission === "granted") {
+                await savePushSubscription();
+                await showGuestMarketingConsent();
+            } else if (Notification.permission === "default") {
+                showPushOptInButton();
             }
         } catch (error) {
-            console.error("ASMAR push error:", error);
+            console.error("MODR ONE push initialization error:", error);
         }
     }
 
-    window.addEventListener("load", function () {
-        setTimeout(enableAsmarNotifications, 1200);
-    });
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", initializePush, {
+            once: true
+        });
+    } else {
+        initializePush();
+    }
 })();
 </script>
 
@@ -8365,79 +8521,7 @@ document.addEventListener("DOMContentLoaded", function () {
 });
 </script>
 
-<script>
-(function () {
-    const vapidPublicKey = {{ vapid_public_key|tojson }};
-    const csrfToken = {{ csrf_token|tojson }};
-    const customerId = {{ session.get("customer_id")|tojson }};
 
-    if (!customerId || !vapidPublicKey) {
-        return;
-    }
-
-    if (!("serviceWorker" in navigator) ||
-        !("PushManager" in window) ||
-        !("Notification" in window)) {
-        return;
-    }
-
-    function urlBase64ToUint8Array(base64String) {
-        const padding = "=".repeat((4 - base64String.length % 4) % 4);
-        const base64 = (base64String + padding)
-            .replace(/-/g, "+")
-            .replace(/_/g, "/");
-
-        const rawData = window.atob(base64);
-        return Uint8Array.from([...rawData].map(char => char.charCodeAt(0)));
-    }
-
-    async function enableAsmarNotifications() {
-        try {
-            const registration = await navigator.serviceWorker.register("/sw.js");
-
-            let permission = Notification.permission;
-
-            if (permission === "default") {
-                permission = await Notification.requestPermission();
-            }
-
-            if (permission !== "granted") {
-                return;
-            }
-
-            let subscription = await registration.pushManager.getSubscription();
-
-            if (!subscription) {
-                subscription = await registration.pushManager.subscribe({
-                    userVisibleOnly: true,
-                    applicationServerKey: urlBase64ToUint8Array(vapidPublicKey)
-                });
-            }
-
-            const response = await fetch("/api/push/subscribe", {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "X-CSRFToken": csrfToken
-                },
-                body: JSON.stringify(subscription.toJSON())
-            });
-
-            const data = await response.json();
-
-            if (!data.ok) {
-                console.error("Push subscription failed:", data.error);
-            }
-        } catch (error) {
-            console.error("ASMAR push error:", error);
-        }
-    }
-
-    window.addEventListener("load", function () {
-        setTimeout(enableAsmarNotifications, 1200);
-    });
-})();
-</script>
 
 
 
