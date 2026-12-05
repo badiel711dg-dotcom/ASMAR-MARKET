@@ -3,6 +3,9 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/images/apple-touch-icon.png">
+
     <meta name="theme-color" content="#281B17">
     <title>مرحبًا بك | MODRONE</title>
     <meta name="description" content="مرحبًا بك في MODRONE، وجهتك للتسوق واكتشاف المتاجر والمنتجات.">    <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1716,5 +1719,16 @@
 
     </main>
 {% include "partials/dhirgham_widget.html" %}
+
+<script>
+if ("serviceWorker" in navigator) {
+    window.addEventListener("load", function () {
+        navigator.serviceWorker.register("/sw.js").catch(function (error) {
+            console.warn("MODR ONE service worker registration failed:", error);
+        });
+    });
+}
+</script>
+
 </body>
 </html>
