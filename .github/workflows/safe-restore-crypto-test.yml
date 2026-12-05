@@ -1,0 +1,62 @@
+name: SAFE RESTORE Crypto Verification
+
+on:
+  push:
+    branches:
+      - safe-restore-crypto-test
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-cryptography:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install cryptography
+        run: python -m pip install cryptography==51.0.1
+
+      - name: Verify signatures
+        run: |
+          python - <<'PY'
+          from safe_restore.signature_verifier import verify_ecdsa_p256_signature
+
+          public_key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEvB0Ldp0IUF5VID8mInSHQ3AfBok+3UnTR9VnG3MGdI5aM9hwZT9ZIcG4l24z0p5Vfi8fRBU0uzGPRP0p8/XKrA=="
+          message = b"MODR-ONE-DEVICE-AUTH:v1\nSAFE-RESTORE-TEST"
+          signature = "PdZv0Kigl+CzpiXMUK5t970fXIVK5ZX487NlcwIhLJ76juWLWWgqwOTkuIzRN6d5QPht9bdX7wGNWJ/pH8t9JQ=="
+
+          assert verify_ecdsa_p256_signature(public_key, message, signature)
+          print("VALID SIGNATURE: PASS")
+
+          assert not verify_ecdsa_p256_signature(
+              public_key, message + b"-ALTERED", signature
+          )
+          print("ALTERED MESSAGE: REJECTED")
+
+          altered_signature = (
+              signature[:-2]
+              + ("A" if signature[-2] != "A" else "B")
+              + signature[-1]
+          )
+          assert not verify_ecdsa_p256_signature(
+              public_key, message, altered_signature
+          )
+          print("ALTERED SIGNATURE: REJECTED")
+
+          assert not verify_ecdsa_p256_signature(
+              public_key, message, "INVALID"
+          )
+          print("MALFORMED SIGNATURE: REJECTED")
+
+          print("ALL CRYPTOGRAPHY TESTS PASSED")
+          PY
