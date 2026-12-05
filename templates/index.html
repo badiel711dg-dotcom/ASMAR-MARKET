@@ -5848,6 +5848,12 @@ document.addEventListener("DOMContentLoaded", function () {
             return;
         }
 
+        if (currentConsent) {
+            const existingPanel = document.getElementById("modr-guest-marketing-consent");
+            if (existingPanel) existingPanel.remove();
+            return;
+        }
+
         let panel = document.getElementById("modr-guest-marketing-consent");
         if (panel) panel.remove();
 
@@ -5909,6 +5915,10 @@ document.addEventListener("DOMContentLoaded", function () {
 
                 if (!response.ok || !data.ok) {
                     throw new Error(data.error || "Consent update failed");
+                }
+
+                if (checkbox.checked) {
+                    panel.remove();
                 }
             } catch (error) {
                 console.error("Guest marketing consent error:", error);

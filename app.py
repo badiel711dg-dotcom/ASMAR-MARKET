@@ -408,6 +408,7 @@ def csrf_protect():
                     or request.path == "/merchant/settings"
                     or request.path.startswith("/advertise/campaign/")
                     or request.path == "/api/asmar-ai"
+                    or request.path == "/admin/invoice-logo"
                 )
             ):
                 token = request.form.get("csrf_token", "")
